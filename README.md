@@ -67,6 +67,16 @@ This project provides a fully functional Hubitat driver for Big Ass Fan i6 (and 
 | **Refresh** | Update all states and temperature |
 | **Reverse Fan** | Toggle between forward and reverse |
 
+### Special Modes
+
+| Mode | Commands | Description |
+|------|----------|-------------|
+| **Whoosh** | Enable/Disable Whoosh | Varies fan speed to mimic natural breezes for enhanced comfort |
+| **Eco** | Enable/Disable Eco | Energy-saving mode optimizes power consumption |
+| **Auto Comfort** | Enable/Disable Auto Comfort | Fan automatically adjusts based on temperature and comfort settings |
+| **Motion Sense** | Enable/Disable Motion Sense | Fan responds to room occupancy (requires compatible sensor) |
+| **Dim to Warm** | Enable/Disable Dim to Warm | Light gets warmer in color as you dim (i6 feature only) |
+
 ### Seasonal Modes
 
 #### Cooling Mode (Summer)
@@ -84,6 +94,51 @@ Command: Set Heating Mode
 - Effect: Pulls air UP, redistributes warm air from ceiling
 - Recommended Speed: LOW (avoid cold drafts)
 - Perfect for: High ceilings, lofted spaces, reducing heating costs
+```
+
+### Special Modes Explained
+
+#### Whoosh Mode
+```
+Commands: Enable Whoosh / Disable Whoosh
+- Effect: Fan speed varies silently around current setting
+- Mimics: Natural outdoor breezes
+- Benefits: More comfortable than constant speed
+- Best with: Medium speeds for subtle variation
+```
+
+#### Eco Mode
+```
+Commands: Enable Eco / Disable Eco
+- Effect: Optimizes power consumption
+- Benefits: Reduces energy usage while maintaining comfort
+- Compatibility: Primarily for Haiku models
+```
+
+#### Auto Comfort Mode
+```
+Commands: Enable Auto Comfort / Disable Auto Comfort
+- Effect: Fan adjusts automatically based on temperature sensor
+- Benefits: Set it and forget it operation
+- Works with: Built-in temperature sensor
+- Note: Fan will increase speed when room gets warmer
+```
+
+#### Motion Sense Mode
+```
+Commands: Enable Motion Sense / Disable Motion Sense
+- Effect: Fan turns on/off based on room occupancy
+- Benefits: Energy savings when room is unoccupied
+- Requires: Compatible motion sensor hardware
+```
+
+#### Dim to Warm Mode (i6 Only)
+```
+Commands: Enable Dim to Warm / Disable Dim to Warm
+- Effect: Light color temperature warms as you dim
+- Mimics: Traditional incandescent bulb behavior
+- Benefits: More natural dimming experience
+- Compatibility: i6 models only
 ```
 
 ### Dashboard Setup
@@ -110,6 +165,21 @@ Command: Set Heating Mode
    - Template: "Button"
    - Command: "Set Cooling Mode"
 
+6. **Whoosh Mode Toggle**
+   - Template: "Button" or "Attribute"
+   - Commands: "Enable Whoosh" / "Disable Whoosh"
+   - Attribute: "whooshMode"
+
+7. **Eco Mode Toggle**
+   - Template: "Button" or "Attribute"
+   - Commands: "Enable Eco" / "Disable Eco"
+   - Attribute: "ecoMode"
+
+8. **Auto Comfort Toggle**
+   - Template: "Button" or "Attribute"
+   - Commands: "Enable Auto Comfort" / "Disable Auto Comfort"
+   - Attribute: "autoComfort"
+
 ## Technical Details
 
 ### Protocol Information
@@ -126,8 +196,15 @@ Command: Set Heating Mode
 | 43 | Fan Power | 0=off, 1=on, 2=auto |
 | 44 | Fan Direction | 0=forward, 1=reverse |
 | 46 | Fan Speed | 1-7 |
+| 47 | Auto Comfort | boolean - auto comfort mode |
+| 52 | Motion Sense | boolean - motion sensing |
+| 54 | Return to Auto | boolean - return to auto after manual |
+| 58 | Whoosh | boolean - whoosh mode |
+| 65 | Eco | boolean - eco mode |
 | 68 | Light Power | 0=off, 1=on, 2=auto |
 | 69 | Light Level | 0-16 (converted to 0-100%) |
+| 74 | Light Return to Auto | boolean - light auto return |
+| 77 | Dim to Warm | boolean - dim to warm (i6 only) |
 | 86 | Temperature | Celsius × 100 |
 
 ### Command Examples (Hex)
@@ -140,6 +217,18 @@ Fan power OFF:    12 07 12 05 1a 03 d8 02 00
 Fan speed (N):    12 07 12 05 1a 03 f0 02 [N]  (N = 0-7)
 Fan direction:    12 07 12 05 1a 03 e0 02 [0|1]  (0=fwd, 1=rev)
 Light level (N):  12 07 12 05 1a 03 a8 04 [N]  (N = 0-16)
+
+Special Modes:
+Whoosh ON:        12 07 12 05 1a 03 d0 03 01
+Whoosh OFF:       12 07 12 05 1a 03 d0 03 00
+Eco ON:           12 07 12 05 1a 03 88 04 01
+Eco OFF:          12 07 12 05 1a 03 88 04 00
+Auto Comfort ON:  12 07 12 05 1a 03 f8 02 01
+Auto Comfort OFF: 12 07 12 05 1a 03 f8 02 00
+Motion Sense ON:  12 07 12 05 1a 03 a0 03 01
+Motion Sense OFF: 12 07 12 05 1a 03 a0 03 00
+Dim to Warm ON:   12 07 12 05 1a 03 a8 04 01
+Dim to Warm OFF:  12 07 12 05 1a 03 a8 04 00
 ```
 
 ## Troubleshooting
@@ -263,6 +352,27 @@ IF no motion for 30 minutes
 THEN Turn Fan Off
 ```
 
+### Special Mode Automations
+```groovy
+// Whoosh mode for natural comfort
+IF temperature > 72°F AND fan is on
+THEN Enable Whoosh
+
+// Eco mode overnight
+IF time is 10:00 PM
+THEN Enable Eco Mode
+
+// Auto comfort during day
+IF time is 7:00 AM
+THEN Enable Auto Comfort
+AND Set Cooling Mode
+
+// Dim to warm for evening ambiance
+IF time is 8:00 PM
+THEN Enable Dim to Warm
+AND Set Level to 30%
+```
+
 ## Credits
 
 **Protocol Reverse Engineering:**
@@ -288,7 +398,13 @@ For issues or questions:
 
 ## Version History
 
-### v2.0 (Current)
+### v3.0 (Current)
+- ✅ Special mode support: Whoosh, Eco, Auto Comfort, Motion Sense, Dim to Warm
+- ✅ Advanced protobuf field encoding/decoding
+- ✅ All mode states displayed in Current States
+- ✅ Complete control of all i6 fan features
+
+### v2.0
 - ✅ Complete protobuf protocol implementation
 - ✅ Fan control (on/off, speed, direction)
 - ✅ Light control (0-100%)

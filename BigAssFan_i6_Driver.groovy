@@ -36,9 +36,26 @@ metadata {
         command "setCoolingMode"
         command "setHeatingMode"
 
+        // Special mode commands
+        command "enableWhoosh"
+        command "disableWhoosh"
+        command "enableEco"
+        command "disableEco"
+        command "enableAutoComfort"
+        command "disableAutoComfort"
+        command "enableMotionSense"
+        command "disableMotionSense"
+        command "enableDimToWarm"
+        command "disableDimToWarm"
+
         attribute "fanDirection", "string"
         attribute "fanMode", "string"
         attribute "lightLevel", "number"
+        attribute "whooshMode", "string"
+        attribute "ecoMode", "string"
+        attribute "autoComfort", "string"
+        attribute "motionSense", "string"
+        attribute "dimToWarm", "string"
     }
 }
 
@@ -67,8 +84,15 @@ preferences {
 @Field static final int FIELD_FAN_POWER = 43      // 0=off, 1=on, 2=auto
 @Field static final int FIELD_FAN_DIRECTION = 44  // 0=clockwise, 1=counterclockwise
 @Field static final int FIELD_FAN_SPEED = 46      // 1-7
+@Field static final int FIELD_AUTO_COMFORT = 47   // boolean - auto comfort mode
+@Field static final int FIELD_MOTION_SENSE = 52   // boolean - motion sensing
+@Field static final int FIELD_RETURN_TO_AUTO = 54 // boolean - return to auto after manual
+@Field static final int FIELD_WHOOSH = 58         // boolean - whoosh mode
+@Field static final int FIELD_ECO = 65            // boolean - eco mode
 @Field static final int FIELD_LIGHT_POWER = 68    // 0=off, 1=on, 2=auto
 @Field static final int FIELD_LIGHT_LEVEL = 69    // 0-16
+@Field static final int FIELD_LIGHT_RETURN_TO_AUTO = 74 // boolean - light return to auto
+@Field static final int FIELD_DIM_TO_WARM = 77    // boolean - dim to warm (i6 only)
 @Field static final int FIELD_TEMPERATURE = 86    // Celsius * 100
 
 def installed() {
@@ -241,6 +265,70 @@ def setHeatingMode() {
     setFanDirection("reverse")
 }
 
+// ========================================
+// Special Mode Commands
+// ========================================
+
+def enableWhoosh() {
+    logDebug "enableWhoosh() - Whoosh mode mimics natural breezes"
+    sendBooleanField(FIELD_WHOOSH, true)
+    runIn(1, refresh)
+}
+
+def disableWhoosh() {
+    logDebug "disableWhoosh()"
+    sendBooleanField(FIELD_WHOOSH, false)
+    runIn(1, refresh)
+}
+
+def enableEco() {
+    logDebug "enableEco() - Energy saving mode"
+    sendBooleanField(FIELD_ECO, true)
+    runIn(1, refresh)
+}
+
+def disableEco() {
+    logDebug "disableEco()"
+    sendBooleanField(FIELD_ECO, false)
+    runIn(1, refresh)
+}
+
+def enableAutoComfort() {
+    logDebug "enableAutoComfort() - Fan adjusts based on comfort settings"
+    sendBooleanField(FIELD_AUTO_COMFORT, true)
+    runIn(1, refresh)
+}
+
+def disableAutoComfort() {
+    logDebug "disableAutoComfort()"
+    sendBooleanField(FIELD_AUTO_COMFORT, false)
+    runIn(1, refresh)
+}
+
+def enableMotionSense() {
+    logDebug "enableMotionSense() - Fan responds to occupancy"
+    sendBooleanField(FIELD_MOTION_SENSE, true)
+    runIn(1, refresh)
+}
+
+def disableMotionSense() {
+    logDebug "disableMotionSense()"
+    sendBooleanField(FIELD_MOTION_SENSE, false)
+    runIn(1, refresh)
+}
+
+def enableDimToWarm() {
+    logDebug "enableDimToWarm() - Light gets warmer as you dim"
+    sendBooleanField(FIELD_DIM_TO_WARM, true)
+    runIn(1, refresh)
+}
+
+def disableDimToWarm() {
+    logDebug "disableDimToWarm()"
+    sendBooleanField(FIELD_DIM_TO_WARM, false)
+    runIn(1, refresh)
+}
+
 def refresh() {
     logDebug "refresh()"
     sendProbe()
@@ -284,6 +372,42 @@ def sendFanDirection(int direction) {
     direction = direction == 0 ? 0 : 1
     byte[] cmd = [0x12, 0x07, 0x12, 0x05, 0x1a, 0x03, 0xe0, 0x02, (byte)direction] as byte[]
     sendCommand(cmd)
+}
+
+def sendBooleanField(int fieldNumber, boolean value) {
+    // Command format: [0x12, 0x07, 0x12, 0x05, 0x1a, 0x03, <field_varint>, <value>]
+    // Field number is encoded as: (fieldNumber << 3) | wireType
+    // For boolean/varint, wireType = 0
+
+    int fieldTag = (fieldNumber << 3) | 0
+    byte[] fieldVarint = encodeVarint(fieldTag)
+
+    byte valueInt = value ? (byte)1 : (byte)0
+
+    // Build command
+    ByteArrayOutputStream cmd = new ByteArrayOutputStream()
+    cmd.write(0x12)
+    cmd.write(0x07)
+    cmd.write(0x12)
+    cmd.write(0x05)
+    cmd.write(0x1a)
+    cmd.write(0x03)
+    cmd.write(fieldVarint)
+    cmd.write(valueInt)
+
+    sendCommand(cmd.toByteArray())
+}
+
+byte[] encodeVarint(int value) {
+    ByteArrayOutputStream result = new ByteArrayOutputStream()
+
+    while (value > 0x7F) {
+        result.write((byte)((value & 0x7F) | 0x80))
+        value >>>= 7
+    }
+    result.write((byte)(value & 0x7F))
+
+    return result.toByteArray()
 }
 
 // ========================================
@@ -396,7 +520,15 @@ def parseProtobuf(byte[] data) {
         Integer lightLevel = findProtobufField(data, FIELD_LIGHT_LEVEL)
         Integer temperature = findProtobufField(data, FIELD_TEMPERATURE)
 
+        // Extract special mode fields
+        Integer whoosh = findProtobufField(data, FIELD_WHOOSH)
+        Integer eco = findProtobufField(data, FIELD_ECO)
+        Integer autoComfort = findProtobufField(data, FIELD_AUTO_COMFORT)
+        Integer motionSense = findProtobufField(data, FIELD_MOTION_SENSE)
+        Integer dimToWarm = findProtobufField(data, FIELD_DIM_TO_WARM)
+
         logDebug "Found fields - Power:${fanPower} Speed:${fanSpeed} Dir:${fanDirection} Light:${lightLevel} Temp:${temperature}"
+        logDebug "Special modes - Whoosh:${whoosh} Eco:${eco} AutoComfort:${autoComfort} Motion:${motionSense} DimToWarm:${dimToWarm}"
 
         // Update fan power/switch
         if (fanPower != null) {
@@ -463,6 +595,47 @@ def parseProtobuf(byte[] data) {
         }
     } else {
         logDebug "No temperature field found in response"
+    }
+
+    // Update special mode states
+    if (whoosh != null) {
+        String whooshState = (whoosh == 1) ? "enabled" : "disabled"
+        if (device.currentValue("whooshMode") != whooshState) {
+            sendEvent(name: "whooshMode", value: whooshState)
+            logDebug "Whoosh mode: ${whooshState}"
+        }
+    }
+
+    if (eco != null) {
+        String ecoState = (eco == 1) ? "enabled" : "disabled"
+        if (device.currentValue("ecoMode") != ecoState) {
+            sendEvent(name: "ecoMode", value: ecoState)
+            logDebug "Eco mode: ${ecoState}"
+        }
+    }
+
+    if (autoComfort != null) {
+        String acState = (autoComfort == 1) ? "enabled" : "disabled"
+        if (device.currentValue("autoComfort") != acState) {
+            sendEvent(name: "autoComfort", value: acState)
+            logDebug "Auto comfort: ${acState}"
+        }
+    }
+
+    if (motionSense != null) {
+        String msState = (motionSense == 1) ? "enabled" : "disabled"
+        if (device.currentValue("motionSense") != msState) {
+            sendEvent(name: "motionSense", value: msState)
+            logDebug "Motion sense: ${msState}"
+        }
+    }
+
+    if (dimToWarm != null) {
+        String dtwState = (dimToWarm == 1) ? "enabled" : "disabled"
+        if (device.currentValue("dimToWarm") != dtwState) {
+            sendEvent(name: "dimToWarm", value: dtwState)
+            logDebug "Dim to warm: ${dtwState}"
+        }
     }
     } catch (Exception e) {
         log.error "parseProtobuf error: ${e.message}"
