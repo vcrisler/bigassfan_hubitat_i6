@@ -1,5 +1,5 @@
 /**
- *  Big Ass Fan i6 Driver (Protobuf Protocol)
+ *  Big Ass Fan i6 Driver (Protobuf Protocol) - FIXED VERSION
  *
  *  Copyright 2026
  *
@@ -12,8 +12,12 @@
  *  on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License
  *  for the specific language governing permissions and limitations under the License.
  *
- *  Based on protocol reverse-engineering from:
- *  https://github.com/oogje/homebridge-i6-bigAssFans
+ *  FIXES:
+ *  - Added connection state tracking
+ *  - Added keepalive ping every 30 seconds
+ *  - Better error handling - won't send on dead sockets
+ *  - Exponential backoff on connection failures
+ *  - Proper reconnection logic
  */
 
 import groovy.transform.Field
@@ -35,6 +39,11 @@ metadata {
         command "setFanDirection", [[name: "direction", type: "ENUM", constraints: ["forward", "reverse"]]]
         command "setCoolingMode"
         command "setHeatingMode"
+        command "setSpeed", [[name: "fanSpeed", type: "ENUM", description: "Fan speed", constraints: ["off", "low", "medium-low", "medium", "medium-high", "high", "on", "auto"]]]
+        command "setLevel", [
+            [name: "level", type: "NUMBER", description: "Light brightness (0-100)", constraints: ["NUMBER"]],
+            [name: "duration", type: "NUMBER", description: "Transition duration in seconds (optional)"]
+        ]
 
         // Special mode commands
         command "enableWhoosh"
@@ -47,15 +56,24 @@ metadata {
         command "disableMotionSense"
         command "enableDimToWarm"
         command "disableDimToWarm"
+        
+        command "setColorTemperature", [[
+            name: "colorTemp", 
+            type: "ENUM", 
+            description: "Light color temperature",
+            constraints: ["2200", "2700", "3000", "3500", "4000", "5000", "6500"]
+        ]]
 
         attribute "fanDirection", "string"
         attribute "fanMode", "string"
         attribute "lightLevel", "number"
+        attribute "colorTemperature", "number"
         attribute "whooshMode", "string"
         attribute "ecoMode", "string"
         attribute "autoComfort", "string"
         attribute "motionSense", "string"
         attribute "dimToWarm", "string"
+        attribute "connectionStatus", "string"  // NEW: Track connection state
     }
 }
 
@@ -64,6 +82,7 @@ preferences {
         input name: "deviceIp", type: "text", title: "Fan IP Address", required: true
         input name: "devicePort", type: "number", title: "Fan Port", defaultValue: 31415, required: true
         input name: "pollInterval", type: "number", title: "Poll Interval (seconds)", defaultValue: 60, required: true
+        input name: "keepaliveInterval", type: "number", title: "Keepalive Interval (seconds)", defaultValue: 30, required: true
         input name: "logEnable", type: "bool", title: "Enable Debug Logging", defaultValue: true
     }
 }
@@ -81,22 +100,30 @@ preferences {
 @Field static final byte[] CMD_FAN_OFF = [0x12, 0x07, 0x12, 0x05, 0x1a, 0x03, 0xd8, 0x02, 0x00] as byte[]
 
 // Protobuf Field Numbers
-@Field static final int FIELD_FAN_POWER = 43      // 0=off, 1=on, 2=auto
-@Field static final int FIELD_FAN_DIRECTION = 44  // 0=clockwise, 1=counterclockwise
-@Field static final int FIELD_FAN_SPEED = 46      // 1-7
-@Field static final int FIELD_AUTO_COMFORT = 47   // boolean - auto comfort mode
-@Field static final int FIELD_MOTION_SENSE = 52   // boolean - motion sensing
-@Field static final int FIELD_RETURN_TO_AUTO = 54 // boolean - return to auto after manual
-@Field static final int FIELD_WHOOSH = 58         // boolean - whoosh mode
-@Field static final int FIELD_ECO = 65            // boolean - eco mode
-@Field static final int FIELD_LIGHT_POWER = 68    // 0=off, 1=on, 2=auto
-@Field static final int FIELD_LIGHT_LEVEL = 69    // 0-16
-@Field static final int FIELD_LIGHT_RETURN_TO_AUTO = 74 // boolean - light return to auto
-@Field static final int FIELD_DIM_TO_WARM = 77    // boolean - dim to warm (i6 only)
-@Field static final int FIELD_TEMPERATURE = 86    // Celsius * 100
+@Field static final int FIELD_FAN_POWER = 43
+@Field static final int FIELD_FAN_DIRECTION = 44
+@Field static final int FIELD_FAN_SPEED = 46
+@Field static final int FIELD_AUTO_COMFORT = 47
+@Field static final int FIELD_MOTION_SENSE = 52
+@Field static final int FIELD_RETURN_TO_AUTO = 54
+@Field static final int FIELD_WHOOSH = 58
+@Field static final int FIELD_ECO = 65
+@Field static final int FIELD_LIGHT_POWER = 68
+@Field static final int FIELD_LIGHT_LEVEL = 69
+@Field static final int FIELD_LIGHT_RETURN_TO_AUTO = 74
+@Field static final int FIELD_DIM_TO_WARM = 77
+@Field static final int FIELD_COLOR_TEMPERATURE = 71
+@Field static final int FIELD_TEMPERATURE = 86
+
+// Connection state tracking
+@Field volatile Boolean isConnected = false
+@Field volatile int reconnectAttempts = 0
+@Field static final int MAX_RECONNECT_DELAY = 300  // 5 minutes max
 
 def installed() {
     logDebug "installed()"
+    state.isConnected = false
+    state.reconnectAttempts = 0
     initialize()
 }
 
@@ -104,59 +131,174 @@ def updated() {
     logDebug "updated()"
     unschedule()
     if (logEnable) runIn(1800, logsOff)
+    state.reconnectAttempts = 0
+    state.firstParseComplete = false  // Reset to force state update on next parse
     initialize()
 }
 
 def initialize() {
     logDebug "initialize()"
-
+    
+    // Clear debug flag so we get fresh field scan
+    state.debugFieldsSeen = false
+    state.firstParseComplete = false
+    state.previousFields = [:]  // Initialize empty map for field tracking
+    
+    log.info "🔍 Field tracking active - change color temp in app to see which field changes!"
+    
+    // Clear any existing timers
+    unschedule()
+    
+    // Update connection status
+    updateConnectionStatus("initializing")
+    
     // Close any existing connection
-    try {
-        interfaces.rawSocket.close()
-    } catch (Exception e) {
-        // Ignore
-    }
-
+    disconnect()
+    
     // Connect to fan
     connect()
-
-    // Schedule polling using runIn instead of cron
-    if (pollInterval > 0) {
-        runIn(pollInterval, scheduledRefresh)
-    }
 }
 
-def scheduledRefresh() {
-    refresh()
-
-    // Reschedule for next poll
-    if (pollInterval > 0) {
-        runIn(pollInterval, scheduledRefresh)
-    }
+def updateConnectionStatus(String status) {
+    sendEvent(name: "connectionStatus", value: status)
+    logDebug "Connection status: ${status}"
 }
 
 def connect() {
     if (!deviceIp) {
         log.warn "No device IP configured - skipping connection"
+        updateConnectionStatus("not configured")
         return
     }
 
     try {
         logDebug "Connecting to ${deviceIp}:${devicePort}"
-        interfaces.rawSocket.connect(deviceIp, devicePort.toInteger(), byteInterface: true, readDelay: 200)
-
-        // Wait a moment then send initial query
-        runIn(2, sendProbe)
+        updateConnectionStatus("connecting")
+        
+        interfaces.rawSocket.connect(
+            deviceIp, 
+            devicePort.toInteger(), 
+            byteInterface: true, 
+            readDelay: 200
+        )
+        
+        // Optimistically assume connection - send probe and wait for response
+        // If we get a response in parse(), we'll mark as connected
+        // If we get an error in socketStatus, we'll mark as disconnected
+        logDebug "Socket opened, sending initial probe..."
+        runIn(2, sendInitialProbe)
+        
     } catch (Exception e) {
         log.error "Connection failed: ${e.message}"
+        updateConnectionStatus("connection failed")
+        scheduleReconnect()
+    }
+}
+
+def sendInitialProbe() {
+    logDebug "Sending initial probe to test connection..."
+    
+    // Try to send - if this works and we get a response, we're connected
+    try {
+        byte[] encoded = slipEncode(CMD_PROBE)
+        interfaces.rawSocket.sendMessage(hubitat.helper.HexUtils.byteArrayToHexString(encoded))
+        
+        // Give it 3 seconds - if we get a parse() callback, onConnected() will be called
+        // Otherwise assume connection failed
+        runIn(3, checkConnectionTimeout)
+        
+    } catch (Exception e) {
+        log.error "Initial probe failed: ${e.message}"
+        updateConnectionStatus("probe failed")
+        scheduleReconnect()
+    }
+}
+
+def checkConnectionTimeout() {
+    if (!state.isConnected) {
+        log.warn "Connection timeout - no response to initial probe"
+        updateConnectionStatus("timeout")
+        scheduleReconnect()
     }
 }
 
 def disconnect() {
     try {
+        state.isConnected = false
+        unschedule('scheduledRefresh')
+        unschedule('keepalive')
         interfaces.rawSocket.close()
+        updateConnectionStatus("disconnected")
     } catch (Exception e) {
-        // Ignore
+        logDebug "Disconnect error (ignored): ${e.message}"
+    }
+}
+
+def scheduleReconnect() {
+    // Exponential backoff: 5s, 10s, 20s, 40s, 80s, up to MAX_RECONNECT_DELAY
+    int attempts = state.reconnectAttempts ?: 0
+    int delay = Math.min(5 * Math.pow(2, attempts) as int, MAX_RECONNECT_DELAY)
+    
+    state.reconnectAttempts = attempts + 1
+    
+    log.warn "Scheduling reconnect in ${delay} seconds (attempt ${attempts + 1})"
+    updateConnectionStatus("reconnecting in ${delay}s")
+    
+    runIn(delay, connect)
+}
+
+def onConnected() {
+    logDebug "Connection confirmed!"
+    state.isConnected = true
+    state.reconnectAttempts = 0
+    updateConnectionStatus("connected")
+    
+    // Cancel the timeout check since we're now connected
+    unschedule('checkConnectionTimeout')
+    
+    // Don't send initial queries here - already done in sendInitialProbe
+    // Just set up the keepalive and polling timers
+    
+    // Start keepalive timer
+    if (keepaliveInterval > 0) {
+        schedule("0/${keepaliveInterval} * * * * ?", keepalive)
+    }
+    
+    // Start polling timer
+    if (pollInterval > 0) {
+        runIn(pollInterval, scheduledRefresh)
+    }
+    
+    // Send full query now to get all status
+    runIn(1, sendFullQuery)
+}
+
+def sendFullQuery() {
+    logDebug "Sending full status query"
+    sendCapabilities()
+    
+    // Try multiple query types to find which returns state
+    for (int i = 1; i <= 10; i++) {
+        sendQuery(i)
+    }
+}
+
+def keepalive() {
+    if (!state.isConnected) {
+        logDebug "Keepalive skipped - not connected"
+        return
+    }
+    
+    logDebug "Sending keepalive"
+    sendProbe()
+}
+
+def scheduledRefresh() {
+    refresh()
+    
+    // Reschedule for next poll
+    if (pollInterval > 0 && state.isConnected) {
+        runIn(pollInterval, scheduledRefresh)
     }
 }
 
@@ -166,16 +308,16 @@ def disconnect() {
 
 def on() {
     logDebug "on()"
-    sendCommand(CMD_FAN_ON)
-    // Don't update state here - wait for response
-    runIn(1, refresh)
+    if (sendCommand(CMD_FAN_ON)) {
+        runIn(1, refresh)
+    }
 }
 
 def off() {
     logDebug "off()"
-    sendCommand(CMD_FAN_OFF)
-    // Don't update state here - wait for response
-    runIn(1, refresh)
+    if (sendCommand(CMD_FAN_OFF)) {
+        runIn(1, refresh)
+    }
 }
 
 def setSpeed(String fanSpeed) {
@@ -209,8 +351,9 @@ def setSpeed(String fanSpeed) {
             return
     }
 
-    sendFanSpeed(speed)
-    runIn(1, refresh)
+    if (sendFanSpeed(speed)) {
+        runIn(1, refresh)
+    }
 }
 
 def setLevel(level) {
@@ -220,15 +363,15 @@ def setLevel(level) {
 def setLevel(level, duration) {
     logDebug "setLevel(${level})"
 
-    // Convert to integer and clamp to 0-100
     int levelInt = level as int
     levelInt = Math.max(0, Math.min(100, levelInt))
 
-    // Convert to Haiku light level (0-16)
-    int haikuLevel = Math.round((levelInt as double) / 6.25) as int
-
-    sendLightLevel(haikuLevel)
-    runIn(1, refresh)
+    // i6 fans use 0-100 scale directly - send percentage as-is
+    log.info "Setting light brightness to ${levelInt}%"
+    
+    if (sendLightLevel(levelInt)) {
+        runIn(1, refresh)
+    }
 }
 
 def setFanDirection(String direction) {
@@ -239,13 +382,13 @@ def setFanDirection(String direction) {
         dirValue = 1
     }
 
-    sendFanDirection(dirValue)
-    runIn(1, refresh)
+    if (sendFanDirection(dirValue)) {
+        runIn(1, refresh)
+    }
 }
 
 def reverseFan() {
     logDebug "reverseFan()"
-
     String currentDir = device.currentValue("fanDirection") ?: "forward"
 
     if (currentDir == "forward") {
@@ -261,7 +404,7 @@ def setCoolingMode() {
 }
 
 def setHeatingMode() {
-    logDebug "setHeatingMode() - Setting to Reverse (pulls air up, redistributes warm air)"
+    logDebug "setHeatingMode() - Setting to Reverse (pulls air up)"
     setFanDirection("reverse")
 }
 
@@ -270,73 +413,110 @@ def setHeatingMode() {
 // ========================================
 
 def enableWhoosh() {
-    logDebug "enableWhoosh() - Whoosh mode mimics natural breezes"
-    sendBooleanField(FIELD_WHOOSH, true)
-    runIn(1, refresh)
+    logDebug "enableWhoosh()"
+    if (sendBooleanField(FIELD_WHOOSH, true)) {
+        runIn(1, refresh)
+    }
 }
 
 def disableWhoosh() {
     logDebug "disableWhoosh()"
-    sendBooleanField(FIELD_WHOOSH, false)
-    runIn(1, refresh)
+    if (sendBooleanField(FIELD_WHOOSH, false)) {
+        runIn(1, refresh)
+    }
 }
 
 def enableEco() {
-    logDebug "enableEco() - Energy saving mode"
-    sendBooleanField(FIELD_ECO, true)
-    runIn(1, refresh)
+    logDebug "enableEco()"
+    if (sendBooleanField(FIELD_ECO, true)) {
+        runIn(1, refresh)
+    }
 }
 
 def disableEco() {
     logDebug "disableEco()"
-    sendBooleanField(FIELD_ECO, false)
-    runIn(1, refresh)
+    if (sendBooleanField(FIELD_ECO, false)) {
+        runIn(1, refresh)
+    }
 }
 
 def enableAutoComfort() {
-    logDebug "enableAutoComfort() - Fan adjusts based on comfort settings"
-    sendBooleanField(FIELD_AUTO_COMFORT, true)
-    runIn(1, refresh)
+    logDebug "enableAutoComfort()"
+    if (sendBooleanField(FIELD_AUTO_COMFORT, true)) {
+        runIn(1, refresh)
+    }
 }
 
 def disableAutoComfort() {
     logDebug "disableAutoComfort()"
-    sendBooleanField(FIELD_AUTO_COMFORT, false)
-    runIn(1, refresh)
+    if (sendBooleanField(FIELD_AUTO_COMFORT, false)) {
+        runIn(1, refresh)
+    }
 }
 
 def enableMotionSense() {
-    logDebug "enableMotionSense() - Fan responds to occupancy"
-    sendBooleanField(FIELD_MOTION_SENSE, true)
-    runIn(1, refresh)
+    logDebug "enableMotionSense()"
+    if (sendBooleanField(FIELD_MOTION_SENSE, true)) {
+        runIn(1, refresh)
+    }
 }
 
 def disableMotionSense() {
     logDebug "disableMotionSense()"
-    sendBooleanField(FIELD_MOTION_SENSE, false)
-    runIn(1, refresh)
+    if (sendBooleanField(FIELD_MOTION_SENSE, false)) {
+        runIn(1, refresh)
+    }
 }
 
 def enableDimToWarm() {
-    logDebug "enableDimToWarm() - Light gets warmer as you dim"
-    sendBooleanField(FIELD_DIM_TO_WARM, true)
-    runIn(1, refresh)
+    logDebug "enableDimToWarm()"
+    if (sendBooleanField(FIELD_DIM_TO_WARM, true)) {
+        runIn(1, refresh)
+    }
 }
 
 def disableDimToWarm() {
     logDebug "disableDimToWarm()"
-    sendBooleanField(FIELD_DIM_TO_WARM, false)
-    runIn(1, refresh)
+    if (sendBooleanField(FIELD_DIM_TO_WARM, false)) {
+        runIn(1, refresh)
+    }
+}
+
+def setColorTemperature(colorTemp) {
+    logDebug "setColorTemperature(${colorTemp})"
+    
+    // Convert string to integer if needed
+    int kelvin = colorTemp as int
+    
+    // Validate it's one of the supported values
+    List<Integer> validTemps = [2200, 2700, 3000, 3500, 4000, 5000, 6500]
+    if (!validTemps.contains(kelvin)) {
+        log.warn "Invalid color temperature: ${kelvin}K. Must be one of: ${validTemps}"
+        return
+    }
+    
+    log.info "Setting light color temperature to ${kelvin}K"
+    if (sendColorTemperature(kelvin)) {
+        runIn(1, refresh)
+    }
 }
 
 def refresh() {
     logDebug "refresh()"
+    
+    if (!state.isConnected) {
+        log.warn "Cannot refresh - not connected"
+        return
+    }
+    
     sendProbe()
     sendCapabilities()
-
-    // Try additional query types that might contain state
-    sendQuery(1)  // Configuration
-    sendQuery(2)  // Network settings
+    
+    // Try all query types to find color temperature
+    log.info "Querying for color temperature data..."
+    for (int i = 1; i <= 15; i++) {
+        sendQuery(i)
+    }
 }
 
 def sendProbe() {
@@ -353,38 +533,70 @@ def sendQuery(int queryType) {
 }
 
 def sendFanSpeed(int speed) {
-    // Command: [0x12, 0x07, 0x12, 0x05, 0x1a, 0x03, 0xf0, 0x02, <speed>]
     int speedClamped = Math.max(0, Math.min(7, speed as int))
     byte[] cmd = [0x12, 0x07, 0x12, 0x05, 0x1a, 0x03, 0xf0, 0x02, (byte)speedClamped] as byte[]
-    sendCommand(cmd)
+    logDebug "Sending fan speed command: ${bytesToHex(cmd)}"
+    return sendCommand(cmd)
 }
 
 def sendLightLevel(int level) {
-    // Command: [0x12, 0x07, 0x12, 0x05, 0x1a, 0x03, 0xa8, 0x04, <level>]
-    int levelClamped = Math.max(0, Math.min(16, level as int))
+    // Clamp to 0-100 range (supports both 0-16 and 0-100 scales)
+    int levelClamped = Math.max(0, Math.min(100, level as int))
     byte[] cmd = [0x12, 0x07, 0x12, 0x05, 0x1a, 0x03, 0xa8, 0x04, (byte)levelClamped] as byte[]
-    sendCommand(cmd)
+    logDebug "Sending light level command: ${bytesToHex(cmd)}"
+    return sendCommand(cmd)
 }
 
 def sendFanDirection(int direction) {
-    // Command: [0x12, 0x07, 0x12, 0x05, 0x1a, 0x03, 0xe0, 0x02, <direction>]
-    // 0 = clockwise/forward, 1 = counterclockwise/reverse
     direction = direction == 0 ? 0 : 1
     byte[] cmd = [0x12, 0x07, 0x12, 0x05, 0x1a, 0x03, 0xe0, 0x02, (byte)direction] as byte[]
-    sendCommand(cmd)
+    return sendCommand(cmd)
+}
+
+def sendColorTemperature(int kelvin) {
+    // Based on observations, we need to send TWO fields:
+    // Field 70 = 2 (manual color temp mode)
+    // Field 71 = kelvin value (2200-6500)
+    
+    // Field 70 tag: (70 << 3) | 0 = 560 = 0xb0 0x04
+    // Field 71 tag: (71 << 3) | 0 = 568 = 0xb8 0x04
+    
+    byte[] field70Tag = encodeVarint(70 << 3)
+    byte[] field70Value = encodeVarint(2)  // Mode = 2 (manual)
+    
+    byte[] field71Tag = encodeVarint(71 << 3)
+    byte[] field71Value = encodeVarint(kelvin)
+    
+    // Calculate total payload length
+    int payloadLength = field70Tag.length + field70Value.length + field71Tag.length + field71Value.length
+    
+    ByteArrayOutputStream cmd = new ByteArrayOutputStream()
+    cmd.write(0x12)
+    cmd.write(0x04 + payloadLength)  // Outer message length
+    cmd.write(0x12)
+    cmd.write(0x02 + payloadLength)  // Inner message length
+    cmd.write(0x1a)
+    cmd.write((byte)payloadLength)    // Payload length
+    
+    // Field 70 (mode)
+    cmd.write(field70Tag)
+    cmd.write(field70Value)
+    
+    // Field 71 (kelvin)
+    cmd.write(field71Tag)
+    cmd.write(field71Value)
+    
+    byte[] cmdBytes = cmd.toByteArray()
+    log.warn "Sending color temp command (with Field 70=2): ${bytesToHex(cmdBytes)}"
+    
+    return sendCommand(cmdBytes)
 }
 
 def sendBooleanField(int fieldNumber, boolean value) {
-    // Command format: [0x12, 0x07, 0x12, 0x05, 0x1a, 0x03, <field_varint>, <value>]
-    // Field number is encoded as: (fieldNumber << 3) | wireType
-    // For boolean/varint, wireType = 0
-
     int fieldTag = (fieldNumber << 3) | 0
     byte[] fieldVarint = encodeVarint(fieldTag)
-
     byte valueInt = value ? (byte)1 : (byte)0
 
-    // Build command
     ByteArrayOutputStream cmd = new ByteArrayOutputStream()
     cmd.write(0x12)
     cmd.write(0x07)
@@ -395,7 +607,7 @@ def sendBooleanField(int fieldNumber, boolean value) {
     cmd.write(fieldVarint)
     cmd.write(valueInt)
 
-    sendCommand(cmd.toByteArray())
+    return sendCommand(cmd.toByteArray())
 }
 
 byte[] encodeVarint(int value) {
@@ -416,11 +628,8 @@ byte[] encodeVarint(int value) {
 
 byte[] slipEncode(byte[] data) {
     ByteArrayOutputStream encoded = new ByteArrayOutputStream()
-
-    // Start with SLIP_END
     encoded.write(SLIP_END)
 
-    // Encode data with escaping
     for (byte b : data) {
         if (b == SLIP_END) {
             encoded.write(SLIP_ESC)
@@ -433,9 +642,7 @@ byte[] slipEncode(byte[] data) {
         }
     }
 
-    // End with SLIP_END
     encoded.write(SLIP_END)
-
     return encoded.toByteArray()
 }
 
@@ -470,10 +677,16 @@ byte[] slipDecode(byte[] data) {
 }
 
 // ========================================
-// Communication Methods
+// Communication Methods - NOW WITH ERROR HANDLING
 // ========================================
 
-def sendCommand(byte[] command) {
+boolean sendCommand(byte[] command) {
+    // Check if connected before sending
+    if (!state.isConnected) {
+        log.warn "Cannot send command - not connected"
+        return false
+    }
+    
     try {
         byte[] encoded = slipEncode(command)
 
@@ -482,10 +695,17 @@ def sendCommand(byte[] command) {
         }
 
         interfaces.rawSocket.sendMessage(hubitat.helper.HexUtils.byteArrayToHexString(encoded))
+        return true
+        
     } catch (Exception e) {
         log.error "Send command failed: ${e.message}"
-        // Try to reconnect
-        runIn(5, connect)
+        
+        // Mark as disconnected and schedule reconnect
+        state.isConnected = false
+        updateConnectionStatus("send failed")
+        scheduleReconnect()
+        
+        return false
     }
 }
 
@@ -497,7 +717,12 @@ def parse(String message) {
             logDebug "Received ${data.length} bytes"
         }
 
-        // Decode SLIP framing
+        // If we're not yet marked as connected, this response means we ARE connected!
+        if (!state.isConnected) {
+            logDebug "Received first response - connection established!"
+            onConnected()
+        }
+
         byte[] decoded = slipDecode(data)
 
         if (decoded.length > 0) {
@@ -511,6 +736,38 @@ def parse(String message) {
 def parseProtobuf(byte[] data) {
     try {
         logDebug "Parsing ${data.length} bytes of protobuf data"
+        
+        // First time only - show raw data and what fields are present
+        if (state.debugFieldsSeen != true) {
+            logDebug "=== DEBUGGING: Raw protobuf data (first 200 bytes) ==="
+            int dumpLen = Math.min(200, data.length)
+            logDebug bytesToHex(data[0..<dumpLen] as byte[])
+            
+            logDebug "=== DEBUGGING: Scanning for all protobuf fields ==="
+            findProtobufFieldWithDebug(data, -1, true)  // -1 = won't match, just scans
+            state.debugFieldsSeen = true
+        }
+        
+        // Track all field values for color temp discovery
+        Map allFields = findAllProtobufFields(data)
+        if (logEnable && allFields.size() > 0) {
+            // Store previous values
+            if (state.previousFields == null) {
+                state.previousFields = [:]
+            }
+            
+            // Update previousFields with any new fields from this message
+            allFields.each { fieldNum, value ->
+                if (!state.previousFields.containsKey(fieldNum)) {
+                    // First time seeing this field - just store it, don't report
+                    state.previousFields[fieldNum] = value
+                } else if (state.previousFields[fieldNum] != value) {
+                    // Value actually changed!
+                    log.warn "🔥 FIELD CHANGED: Field ${fieldNum}: ${state.previousFields[fieldNum]} → ${value} 🔥"
+                    state.previousFields[fieldNum] = value
+                }
+            }
+        }
 
         // Extract all relevant fields
         Integer fanPower = findProtobufField(data, FIELD_FAN_POWER)
@@ -519,124 +776,144 @@ def parseProtobuf(byte[] data) {
         Integer lightPower = findProtobufField(data, FIELD_LIGHT_POWER)
         Integer lightLevel = findProtobufField(data, FIELD_LIGHT_LEVEL)
         Integer temperature = findProtobufField(data, FIELD_TEMPERATURE)
+        Integer colorTemp = findProtobufField(data, FIELD_COLOR_TEMPERATURE)
+        
+        // Check Field 70 - might be color preset number
+        Integer field70 = findProtobufField(data, 70)
+        if (field70 != null) {
+            log.warn "🔥 FIELD 70 = ${field70} (might be color preset!) 🔥"
+        }
 
-        // Extract special mode fields
         Integer whoosh = findProtobufField(data, FIELD_WHOOSH)
         Integer eco = findProtobufField(data, FIELD_ECO)
         Integer autoComfort = findProtobufField(data, FIELD_AUTO_COMFORT)
         Integer motionSense = findProtobufField(data, FIELD_MOTION_SENSE)
         Integer dimToWarm = findProtobufField(data, FIELD_DIM_TO_WARM)
 
-        logDebug "Found fields - Power:${fanPower} Speed:${fanSpeed} Dir:${fanDirection} Light:${lightLevel} Temp:${temperature}"
+        logDebug "Found fields - Power:${fanPower} Speed:${fanSpeed} Dir:${fanDirection} Light:${lightLevel} Temp:${temperature} ColorTemp:${colorTemp} Field70:${field70}"
         logDebug "Special modes - Whoosh:${whoosh} Eco:${eco} AutoComfort:${autoComfort} Motion:${motionSense} DimToWarm:${dimToWarm}"
 
+        // Force updates if this is first parse after connection
+        boolean forceUpdate = (state.firstParseComplete != true)
+        
         // Update fan power/switch
         if (fanPower != null) {
-        String switchValue = (fanPower == 0) ? "off" : "on"
-        if (device.currentValue("switch") != switchValue) {
-            sendEvent(name: "switch", value: switchValue)
-            logDebug "Fan power: ${switchValue}"
+            String switchValue = (fanPower == 0) ? "off" : "on"
+            if (forceUpdate || device.currentValue("switch") != switchValue) {
+                sendEvent(name: "switch", value: switchValue)
+                log.info "Fan power: ${switchValue}"
+            }
         }
-    }
 
-    // Update fan speed
-    if (fanSpeed != null) {
-        String speedName = convertSpeedToName(fanSpeed)
-        if (device.currentValue("speed") != speedName) {
-            sendEvent(name: "speed", value: speedName)
-            logDebug "Fan speed: ${speedName} (${fanSpeed})"
+        // Update fan speed
+        if (fanSpeed != null) {
+            String speedName = convertSpeedToName(fanSpeed)
+            if (forceUpdate || device.currentValue("speed") != speedName) {
+                sendEvent(name: "speed", value: speedName)
+                log.info "Fan speed: ${speedName} (${fanSpeed})"
+            }
         }
-    }
 
-    // Update fan direction
-    if (fanDirection != null) {
-        String dirName = (fanDirection == 0) ? "forward" : "reverse"
-        String modeName = (fanDirection == 0) ? "Cooling (Down)" : "Heating (Up)"
+        // Update fan direction
+        if (fanDirection != null) {
+            String dirName = (fanDirection == 0) ? "forward" : "reverse"
+            String modeName = (fanDirection == 0) ? "Cooling (Down)" : "Heating (Up)"
 
-        if (device.currentValue("fanDirection") != dirName) {
-            sendEvent(name: "fanDirection", value: dirName)
-            sendEvent(name: "fanMode", value: modeName)
-            logDebug "Fan direction: ${dirName} - ${modeName}"
+            if (forceUpdate || device.currentValue("fanDirection") != dirName) {
+                sendEvent(name: "fanDirection", value: dirName)
+                sendEvent(name: "fanMode", value: modeName)
+                log.info "Fan direction: ${dirName} - ${modeName}"
+            }
         }
-    }
 
-    // Update light level
-    if (lightLevel != null) {
-        // Convert from 0-16 to 0-100
-        int percentLevel = Math.round((lightLevel as double) * 6.25) as int
+        // Update light level
+        if (lightLevel != null) {
+            // i6 fans use 0-100 scale directly
+            int percentLevel = Math.max(0, Math.min(100, lightLevel as int))
 
-        if (device.currentValue("level") != percentLevel) {
-            sendEvent(name: "level", value: percentLevel)
-            sendEvent(name: "lightLevel", value: lightLevel)
-            logDebug "Light level: ${percentLevel}% (${lightLevel}/16)"
+            if (forceUpdate || device.currentValue("level") != percentLevel) {
+                sendEvent(name: "level", value: percentLevel)
+                sendEvent(name: "lightLevel", value: lightLevel)
+                log.info "Light level: ${percentLevel}%"
+            }
         }
-    }
+        
+        // Update color temperature
+        if (colorTemp != null) {
+            if (forceUpdate || device.currentValue("colorTemperature") != colorTemp) {
+                sendEvent(name: "colorTemperature", value: colorTemp, unit: "K")
+                log.info "Color temperature: ${colorTemp}K"
+            }
+        }
+        
+        // Mark first parse complete if we got any state data
+        if (fanPower != null || fanSpeed != null || fanDirection != null || lightLevel != null) {
+            state.firstParseComplete = true
+        }
 
-    // Update temperature
-    if (temperature != null) {
-        logDebug "Processing temperature: raw=${temperature}"
+        // Update temperature
+        if (temperature != null) {
+            logDebug "Processing temperature: raw=${temperature}"
 
-        // Temperature is in hundredths of degrees Celsius
-        double tempC = temperature / 100.0
-        double tempF = tempC * 9.0 / 5.0 + 32.0
+            double tempC = temperature / 100.0
+            double tempF = tempC * 9.0 / 5.0 + 32.0
 
-        logDebug "Converted: ${tempC}°C = ${tempF}°F"
+            logDebug "Converted: ${tempC}°C = ${tempF}°F"
 
-        // Only update if changed by more than 0.5 degrees
-        Double currentTemp = device.currentValue("temperature")
-        logDebug "Current temp value: ${currentTemp}"
+            Double currentTemp = device.currentValue("temperature")
+            logDebug "Current temp value: ${currentTemp}"
 
-        if (currentTemp == null || Math.abs((currentTemp as double) - tempF) > 0.5) {
-            def tempRounded = Math.round(tempF * 10.0) / 10.0
-            logDebug "Setting temperature to ${tempRounded}°F"
-            sendEvent(name: "temperature", value: tempRounded, unit: "°F")
+            if (forceUpdate || currentTemp == null || Math.abs((currentTemp as double) - tempF) > 0.5) {
+                def tempRounded = Math.round(tempF * 10.0) / 10.0
+                logDebug "Setting temperature to ${tempRounded}°F"
+                sendEvent(name: "temperature", value: tempRounded, unit: "°F")
+            } else {
+                logDebug "Temperature change too small, not updating"
+            }
         } else {
-            logDebug "Temperature change too small, not updating (${currentTemp} vs ${tempF})"
+            logDebug "No temperature field found in response"
         }
-    } else {
-        logDebug "No temperature field found in response"
-    }
 
-    // Update special mode states
-    if (whoosh != null) {
-        String whooshState = (whoosh == 1) ? "enabled" : "disabled"
-        if (device.currentValue("whooshMode") != whooshState) {
-            sendEvent(name: "whooshMode", value: whooshState)
-            logDebug "Whoosh mode: ${whooshState}"
+        // Update special mode states
+        if (whoosh != null) {
+            String whooshState = (whoosh == 1) ? "enabled" : "disabled"
+            if (forceUpdate || device.currentValue("whooshMode") != whooshState) {
+                sendEvent(name: "whooshMode", value: whooshState)
+                logDebug "Whoosh mode: ${whooshState}"
+            }
         }
-    }
 
-    if (eco != null) {
-        String ecoState = (eco == 1) ? "enabled" : "disabled"
-        if (device.currentValue("ecoMode") != ecoState) {
-            sendEvent(name: "ecoMode", value: ecoState)
-            logDebug "Eco mode: ${ecoState}"
+        if (eco != null) {
+            String ecoState = (eco == 1) ? "enabled" : "disabled"
+            if (forceUpdate || device.currentValue("ecoMode") != ecoState) {
+                sendEvent(name: "ecoMode", value: ecoState)
+                logDebug "Eco mode: ${ecoState}"
+            }
         }
-    }
 
-    if (autoComfort != null) {
-        String acState = (autoComfort == 1) ? "enabled" : "disabled"
-        if (device.currentValue("autoComfort") != acState) {
-            sendEvent(name: "autoComfort", value: acState)
-            logDebug "Auto comfort: ${acState}"
+        if (autoComfort != null) {
+            String acState = (autoComfort == 1) ? "enabled" : "disabled"
+            if (forceUpdate || device.currentValue("autoComfort") != acState) {
+                sendEvent(name: "autoComfort", value: acState)
+                logDebug "Auto comfort: ${acState}"
+            }
         }
-    }
 
-    if (motionSense != null) {
-        String msState = (motionSense == 1) ? "enabled" : "disabled"
-        if (device.currentValue("motionSense") != msState) {
-            sendEvent(name: "motionSense", value: msState)
-            logDebug "Motion sense: ${msState}"
+        if (motionSense != null) {
+            String msState = (motionSense == 1) ? "enabled" : "disabled"
+            if (forceUpdate || device.currentValue("motionSense") != msState) {
+                sendEvent(name: "motionSense", value: msState)
+                logDebug "Motion sense: ${msState}"
+            }
         }
-    }
 
-    if (dimToWarm != null) {
-        String dtwState = (dimToWarm == 1) ? "enabled" : "disabled"
-        if (device.currentValue("dimToWarm") != dtwState) {
-            sendEvent(name: "dimToWarm", value: dtwState)
-            logDebug "Dim to warm: ${dtwState}"
+        if (dimToWarm != null) {
+            String dtwState = (dimToWarm == 1) ? "enabled" : "disabled"
+            if (forceUpdate || device.currentValue("dimToWarm") != dtwState) {
+                sendEvent(name: "dimToWarm", value: dtwState)
+                logDebug "Dim to warm: ${dtwState}"
+            }
         }
-    }
     } catch (Exception e) {
         log.error "parseProtobuf error: ${e.message}"
         e.printStackTrace()
@@ -665,12 +942,21 @@ String convertSpeedToName(int speed) {
 }
 
 Integer findProtobufField(byte[] data, int targetField) {
+    return findProtobufFieldWithDebug(data, targetField, false)
+}
+
+Map findAllProtobufFields(byte[] data) {
+    Map<Integer, Integer> allFields = [:]
+    findAllFieldsRecursive(data, allFields)
+    return allFields
+}
+
+def findAllFieldsRecursive(byte[] data, Map<Integer, Integer> allFields) {
     int i = 0
 
     while (i < data.length) {
         if (i >= data.length) break
 
-        // Parse field tag (varint)
         def tagResult = parseVarint(data, i)
         if (tagResult == null) break
 
@@ -682,18 +968,17 @@ Integer findProtobufField(byte[] data, int targetField) {
         int fieldNum = tag >> 3
         int wireType = tag & 0x07
 
-        // Wire type 0 = varint
         if (wireType == 0) {
             def valueResult = parseVarint(data, i)
             if (valueResult == null) break
 
             i = valueResult.nextPos
-
-            if (fieldNum == targetField) {
-                return valueResult.value
+            
+            // Store this field value
+            if (!allFields.containsKey(fieldNum) || allFields[fieldNum] != valueResult.value) {
+                allFields[fieldNum] = valueResult.value
             }
         }
-        // Wire type 2 = length-delimited (nested message)
         else if (wireType == 2) {
             def lengthResult = parseVarint(data, i)
             if (lengthResult == null) break
@@ -702,9 +987,61 @@ Integer findProtobufField(byte[] data, int targetField) {
             i = lengthResult.nextPos
 
             if (i + length <= data.length) {
-                // Recursively search nested message
                 byte[] nested = data[i..<(i + length)] as byte[]
-                Integer found = findProtobufField(nested, targetField)
+                findAllFieldsRecursive(nested, allFields)
+                i += length
+            } else {
+                break
+            }
+        }
+        else {
+            break
+        }
+    }
+}
+
+Integer findProtobufFieldWithDebug(byte[] data, int targetField, boolean debug) {
+    int i = 0
+    List<Integer> foundFields = []
+
+    while (i < data.length) {
+        if (i >= data.length) break
+
+        def tagResult = parseVarint(data, i)
+        if (tagResult == null) break
+
+        int tag = tagResult.value
+        i = tagResult.nextPos
+
+        if (tag == 0) break
+
+        int fieldNum = tag >> 3
+        int wireType = tag & 0x07
+
+        if (wireType == 0) {
+            def valueResult = parseVarint(data, i)
+            if (valueResult == null) break
+
+            i = valueResult.nextPos
+            
+            if (debug && !foundFields.contains(fieldNum)) {
+                foundFields.add(fieldNum)
+            }
+
+            if (fieldNum == targetField) {
+                return valueResult.value
+            }
+        }
+        else if (wireType == 2) {
+            def lengthResult = parseVarint(data, i)
+            if (lengthResult == null) break
+
+            int length = lengthResult.value
+            i = lengthResult.nextPos
+
+            if (i + length <= data.length) {
+                byte[] nested = data[i..<(i + length)] as byte[]
+                Integer found = findProtobufFieldWithDebug(nested, targetField, debug)
                 if (found != null) {
                     return found
                 }
@@ -714,9 +1051,12 @@ Integer findProtobufField(byte[] data, int targetField) {
             }
         }
         else {
-            // Unknown wire type, stop parsing
             break
         }
+    }
+    
+    if (debug && foundFields.size() > 0) {
+        logDebug "Fields present in protobuf: ${foundFields.sort()}"
     }
 
     return null
@@ -743,16 +1083,33 @@ Map parseVarint(byte[] data, int offset) {
 }
 
 // ========================================
-// Socket Event Handlers
+// Socket Event Handlers - IMPROVED
 // ========================================
 
 def socketStatus(String message) {
-    logDebug "socketStatus: ${message}"
-
-    if (message.contains("error") || message.contains("failure")) {
-        log.warn "Socket error: ${message}"
-        runIn(10, connect)
+    log.info "socketStatus: ${message}"  // Always log this, not just debug
+    
+    if (message.contains("receive error: Stream closed") || 
+        message.contains("send error: Broken pipe") ||
+        message.contains("send error: Connection reset") ||
+        message.contains("Connection refused") ||
+        message.contains("No route to host")) {
+        
+        log.warn "Socket error detected: ${message}"
+        state.isConnected = false
+        updateConnectionStatus("error: ${message}")
+        
+        // Don't reconnect immediately on every error - use backoff
+        scheduleReconnect()
+        
+    } else if (message == "receive error: Stream is closed") {
+        log.warn "Socket closed by remote"
+        state.isConnected = false
+        updateConnectionStatus("closed by fan")
+        scheduleReconnect()
     }
+    // Note: We don't check for "connection succeeded" anymore since it doesn't always fire
+    // Instead we wait for parse() to be called which means we got data
 }
 
 // ========================================
